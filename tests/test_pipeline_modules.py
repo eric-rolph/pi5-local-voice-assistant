@@ -5,6 +5,8 @@ import asyncio
 import logging
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -108,25 +110,46 @@ def test_compute_chunk_peak_and_silence_detection():
     assert audio_pipeline.is_silence_chunk(loud, threshold=1000.0) is False
 
 
-def test_record_audio_sync_stops_on_button_release_and_silence(monkeypatch, tmp_path: Path):
+def test_resolve_vad_settings_derives_chunk_limit_and_threshold_from_config():
+    assert audio_pipeline.compute_silence_chunk_limit(22050, 1024, 2.0) == 43
+    assert audio_pipeline.compute_silence_chunk_limit(16000, 1024, 1.5) == 23
+    assert audio_pipeline.compute_silence_chunk_limit(0, 1024, 2.0) == audio_pipeline.DEFAULT_SILENCE_CHUNKS
+
+    cfg = {
+        "audio": {
+            "sample_rate": 22050,
+            "chunk_size": 1024,
+            "silence_threshold": 650,
+            "vad_enabled": False,
+        },
+        "pipeline": {
+            "silence_duration": 2.0,
+        },
+    }
+    vad_enabled, threshold, chunk_limit = audio_pipeline.resolve_vad_settings(cfg)
+    assert vad_enabled is False
+    assert threshold == pytest.approx(650.0)
+    assert chunk_limit == 43
+
+
+def test_record_audio_sync_stops_on_stop_event_and_silence(monkeypatch, tmp_path: Path):
     loud_chunk = np.full(16, 2000, dtype=np.int16).tobytes()
     silent_chunk = np.zeros(16, dtype=np.int16).tobytes()
 
-    # 1. Button release stops immediately after 2 frames
+    # 1. stop_event stops immediately after 2 frames (never touches any Debouncer/button)
     stream = MagicMock()
-    stream.read.return_value = loud_chunk
+    stop_event = threading.Event()
+    read_calls = {"count": 0}
+
+    def read_loud(_chunk_size, exception_on_overflow=False):
+        read_calls["count"] += 1
+        if read_calls["count"] >= 2:
+            stop_event.set()
+        return loud_chunk
+
+    stream.read.side_effect = read_loud
     fake_audio = MagicMock()
     fake_audio.open.return_value = stream
-
-    updates = {"count": 0}
-
-    class ReleaseButton:
-        rose = False
-
-        def update(self):
-            updates["count"] += 1
-            if updates["count"] >= 3:
-                self.rose = True
 
     written = {}
 
@@ -151,7 +174,7 @@ def test_record_audio_sync_stops_on_button_release_and_silence(monkeypatch, tmp_
 
     path = audio_pipeline.record_audio_sync(
         audio=fake_audio,
-        button=ReleaseButton(),
+        stop_event=stop_event,
         audio_config={
             "sample_rate": 16000,
             "channels": 1,
@@ -165,34 +188,62 @@ def test_record_audio_sync_stops_on_button_release_and_silence(monkeypatch, tmp_
     stream.stop_stream.assert_called_once()
     stream.close.assert_called_once()
 
-    # 2. Sustained silence stops after min_chunks + silence_chunk_limit + 1 frames
+    # 2. Sustained silence stops using config-derived silence_chunk_limit & threshold
     stream2 = MagicMock()
-    stream2.read.return_value = silent_chunk
+    quiet_below_custom = np.full(16, 400, dtype=np.int16).tobytes()
+    stream2.read.return_value = quiet_below_custom
     fake_audio2 = MagicMock()
     fake_audio2.open.return_value = stream2
 
-    class HeldButton:
-        rose = False
-
-        def update(self):
-            pass
-
+    # sample_rate=160, chunk_size=16, silence_duration=0.3 -> chunk_limit = 3
     audio_pipeline.record_audio_sync(
         audio=fake_audio2,
-        button=HeldButton(),
+        stop_event=threading.Event(),
         audio_config={
-            "sample_rate": 16000,
+            "sample_rate": 160,
             "channels": 1,
             "chunk_size": 16,
             "max_record_duration": 5,
+            "silence_threshold": 500,
         },
+        pipeline_config={"silence_duration": 0.3},
         min_chunks_before_silence=2,
-        silence_chunk_limit=3,
     )
     # frames 1,2 warm-up; frames 3,4,5,6 hit silence_count = 1,2,3,4 (>3 -> break)
     assert stream2.read.call_count == 6
     stream2.stop_stream.assert_called_once()
     stream2.close.assert_called_once()
+
+    # 3. vad_enabled=False ignores silence until stop_event fires
+    stream3 = MagicMock()
+    stop_event3 = threading.Event()
+    calls3 = {"count": 0}
+
+    def read_silent_until_stop(_chunk_size, exception_on_overflow=False):
+        calls3["count"] += 1
+        if calls3["count"] >= 8:
+            stop_event3.set()
+        return silent_chunk
+
+    stream3.read.side_effect = read_silent_until_stop
+    fake_audio3 = MagicMock()
+    fake_audio3.open.return_value = stream3
+
+    audio_pipeline.record_audio_sync(
+        audio=fake_audio3,
+        stop_event=stop_event3,
+        audio_config={
+            "sample_rate": 160,
+            "channels": 1,
+            "chunk_size": 16,
+            "max_record_duration": 5,
+            "silence_threshold": 500,
+            "vad_enabled": False,
+        },
+        pipeline_config={"silence_duration": 0.1},
+        min_chunks_before_silence=1,
+    )
+    assert stream3.read.call_count == 8
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +259,15 @@ def test_clean_llm_response_handles_all_artifacts_and_newlines():
         "Line one.\n\n\n\nLine two.<|eot_id|>\n\nQ: Follow-up"
     )
     assert llm_pipeline.clean_llm_response(raw) == "Line one.\nLine two."
+
+    gemma_raw = (
+        "<bos><start_of_turn>model\nHello from Gemma!<end_of_turn>"
+        "\n<start_of_turn>user\nWhat next?"
+    )
+    assert llm_pipeline.clean_llm_response(gemma_raw) == "Hello from Gemma!"
+
+    chatml_raw = "<|im_start|>assistant\nHello from Qwen.<|im_end|>"
+    assert llm_pipeline.clean_llm_response(chatml_raw) == "Hello from Qwen."
 
 
 def test_build_llm_options_defaults_and_optional_keys():
@@ -230,10 +290,24 @@ def test_format_gemma_prompt_and_extract_chunk_text():
     assert "<start_of_turn>system\nBe concise.<end_of_turn>" in formatted
     assert "<start_of_turn>user\nHi<end_of_turn>\n<start_of_turn>model\n" in formatted
 
+    assert llm_pipeline.extract_chunk_text({"message": {"content": "chat_tok"}}) == "chat_tok"
+    assert llm_pipeline.extract_chunk_text({"message": {"content": None}}) == ""
+    assert (
+        llm_pipeline.extract_chunk_text(
+            SimpleNamespace(message=SimpleNamespace(content="chat_obj"))
+        )
+        == "chat_obj"
+    )
     assert llm_pipeline.extract_chunk_text({"response": "tok"}) == "tok"
     assert llm_pipeline.extract_chunk_text({"response": None}) == ""
     assert llm_pipeline.extract_chunk_text(SimpleNamespace(response="obj")) == "obj"
     assert llm_pipeline.extract_chunk_text(SimpleNamespace()) == ""
+
+    msgs = llm_pipeline.build_chat_messages("Be concise.", "Hi")
+    assert msgs == [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": "Hi"},
+    ]
 
 
 def test_split_buffered_sentences():
@@ -289,12 +363,12 @@ def test_stream_llm_sentences_handles_object_chunks_and_mid_stream_error():
         spoken.append(s)
 
     def flaky_stream(**kwargs):
-        yield SimpleNamespace(response="First sentence. ")
-        yield SimpleNamespace(response="")
+        yield SimpleNamespace(message=SimpleNamespace(content="First sentence. "))
+        yield SimpleNamespace(message=SimpleNamespace(content=""))
         raise RuntimeError("connection reset")
 
     client = MagicMock()
-    client.generate.side_effect = flaky_stream
+    client.chat.side_effect = flaky_stream
 
     full = asyncio.run(
         llm_pipeline.stream_llm_sentences(
@@ -303,11 +377,41 @@ def test_stream_llm_sentences_handles_object_chunks_and_mid_stream_error():
             prompt="p",
             options={},
             on_sentence=on_sentence,
+            messages=[{"role": "user", "content": "p"}],
         )
     )
     # Because a sentence was already emitted, no fallback error sentence is appended
     assert spoken == ["First sentence."]
     assert full == "First sentence."
+    client.chat.assert_called_once()
+
+
+def test_stream_llm_sentences_times_out_promptly_on_hung_stream():
+    async def on_sentence(_s: str):
+        pass
+
+    def hung_stream(**kwargs):
+        time.sleep(0.4)
+        yield {"message": {"content": "Too late."}}
+
+    client = MagicMock()
+    client.chat.side_effect = hung_stream
+
+    async def measure():
+        start = time.monotonic()
+        with pytest.raises(asyncio.TimeoutError):
+            await llm_pipeline.stream_llm_sentences(
+                ollama_client=client,
+                model="gemma2:2b",
+                prompt="p",
+                options={},
+                on_sentence=on_sentence,
+                llm_timeout=0.05,
+            )
+        return time.monotonic() - start
+
+    elapsed = asyncio.run(measure())
+    assert elapsed < 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +446,9 @@ def test_cleanup_temp_file_handles_existing_and_missing(tmp_path: Path):
 
 def test_synthesize_and_play_with_waveform_happy_path(monkeypatch, tmp_path: Path):
     tts_mgr = MagicMock()
-    tts_mgr.generate_speech = AsyncMock(return_value=np.array([0.5, -0.5], dtype=np.float32))
+    tts_mgr.generate_speech = AsyncMock(
+        return_value=(np.array([0.5, -0.5], dtype=np.float32), 24000)
+    )
 
     events: list[str] = []
     led_mgr = MagicMock()
@@ -353,10 +459,16 @@ def test_synthesize_and_play_with_waveform_happy_path(monkeypatch, tmp_path: Pat
     fake_wav = tmp_path / "wave.wav"
     fake_wav.write_bytes(b"RIFF")
 
-    monkeypatch.setattr(audio_playback, "write_wav_temp_file", lambda data, sample_rate=22050: str(fake_wav))
+    captured_sr = {}
+
+    def fake_write(data, sample_rate=22050):
+        captured_sr["sr"] = sample_rate
+        return str(fake_wav)
+
+    monkeypatch.setattr(audio_playback, "write_wav_temp_file", fake_write)
 
     async def fake_play(path, device=audio_playback.DEFAULT_ALSA_DEVICE):
-        events.append(f"aplay:{path}")
+        events.append(f"aplay:{path}:{device}")
         return 0
 
     monkeypatch.setattr(audio_playback, "play_wav_file", fake_play)
@@ -368,11 +480,104 @@ def test_synthesize_and_play_with_waveform_happy_path(monkeypatch, tmp_path: Pat
             led_manager=led_mgr,
             text="Hello world",
             stats=stats,
+            device="plughw:1,0",
         )
     )
-    assert events == [f"led:{fake_wav}", f"aplay:{fake_wav}"]
+    assert captured_sr["sr"] == 24000
+    assert events == [f"led:{fake_wav}", f"aplay:{fake_wav}:plughw:1,0"]
     assert not fake_wav.exists()
     assert stats["avg_tts_time"] >= 0.0
+
+
+def test_synthesize_and_play_with_waveform_stops_led_task_before_cleanup(
+    monkeypatch, tmp_path: Path
+):
+    fake_wav = tmp_path / "wave_race.wav"
+    fake_wav.write_bytes(b"RIFF")
+
+    tts_mgr = MagicMock()
+    tts_mgr.generate_speech = AsyncMock(
+        return_value=(np.array([0.2, -0.2], dtype=np.float32), 22050)
+    )
+    monkeypatch.setattr(
+        audio_playback, "write_wav_temp_file", lambda data, sample_rate=22050: str(fake_wav)
+    )
+
+    events: list[str] = []
+
+    class FakeLEDManager:
+        def __init__(self):
+            self.current_animation_task = None
+
+        async def show_speaking_with_waveform(self, path):
+            async def anim():
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    events.append("anim_cancelled")
+                    raise
+
+            self.current_animation_task = asyncio.create_task(anim())
+
+        async def stop_animation(self):
+            if self.current_animation_task and not self.current_animation_task.done():
+                self.current_animation_task.cancel()
+                try:
+                    await self.current_animation_task
+                except asyncio.CancelledError:
+                    pass
+            events.append("anim_stopped")
+
+        async def show_speaking(self):
+            pass
+
+    led_mgr = FakeLEDManager()
+
+    async def fake_play(path, device=audio_playback.DEFAULT_ALSA_DEVICE):
+        await asyncio.sleep(0)  # allow animation task to start running
+        events.append("aplay_done")
+        return 0
+
+    monkeypatch.setattr(audio_playback, "play_wav_file", fake_play)
+
+    orig_cleanup = audio_playback.cleanup_temp_file
+
+    def tracked_cleanup(path: str):
+        assert led_mgr.current_animation_task is not None
+        assert led_mgr.current_animation_task.done()
+        events.append("cleanup")
+        orig_cleanup(path)
+
+    monkeypatch.setattr(audio_playback, "cleanup_temp_file", tracked_cleanup)
+
+    stats = {"avg_tts_time": 0.0, "successful_queries": 0}
+    asyncio.run(
+        audio_playback.synthesize_and_play_with_waveform(
+            tts_manager=tts_mgr,
+            led_manager=led_mgr,
+            text="Hello",
+            stats=stats,
+        )
+    )
+    assert events == ["aplay_done", "anim_cancelled", "anim_stopped", "cleanup"]
+    assert not fake_wav.exists()
+
+
+def test_play_wav_file_terminates_aplay_on_cancellation(monkeypatch):
+    fake_proc = MagicMock()
+    fake_proc.returncode = None
+    fake_proc.terminate = MagicMock()
+    fake_proc.kill = MagicMock()
+    fake_proc.wait = AsyncMock(side_effect=[asyncio.CancelledError(), 0])
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_proc)
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(audio_playback.play_wav_file("/tmp/test.wav", device="plughw:2,0"))
+
+    fake_proc.terminate.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -501,11 +706,8 @@ def test_record_audio_sync_cleans_up_temp_file_on_sf_write_error(monkeypatch, tm
     fake_audio = MagicMock()
     fake_audio.open.return_value = stream
 
-    class ImmediateReleaseButton:
-        rose = True
-
-        def update(self):
-            pass
+    immediate_stop = threading.Event()
+    immediate_stop.set()
 
     wav_path = tmp_path / "failing_rec.wav"
 
@@ -527,7 +729,7 @@ def test_record_audio_sync_cleans_up_temp_file_on_sf_write_error(monkeypatch, tm
     with pytest.raises(RuntimeError, match="disk full"):
         audio_pipeline.record_audio_sync(
             audio=fake_audio,
-            button=ImmediateReleaseButton(),
+            stop_event=immediate_stop,
             audio_config={
                 "sample_rate": 16000,
                 "channels": 1,

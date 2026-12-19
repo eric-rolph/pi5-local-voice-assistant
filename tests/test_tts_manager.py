@@ -105,6 +105,30 @@ def test_initialize_piper_validates_files_and_binary(monkeypatch, tmp_path: Path
     assert info["model"] == "glados.onnx"
 
 
+def test_initialize_piper_falls_back_to_sys_executable_dir(monkeypatch, tmp_path: Path):
+    model = tmp_path / "glados.onnx"
+    cfg = tmp_path / "glados.onnx.json"
+    model.write_bytes(b"onnx")
+    cfg.write_text("{}", encoding="utf-8")
+
+    fake_bin = tmp_path / "custom_venv" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_python = fake_bin / "python"
+    fake_piper = fake_bin / "piper"
+    fake_python.write_text("", encoding="utf-8")
+    fake_piper.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_piper.chmod(0o755)
+
+    monkeypatch.setattr(sys, "executable", str(fake_python))
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    mgr = TTSManager(engine="piper", voice="glados")
+    mgr.piper_model_path = model
+    mgr.piper_config_path = cfg
+    asyncio.run(mgr.initialize())
+    assert mgr.piper_cmd == str(fake_piper)
+
+
 def test_initialize_unsupported_engine_raises_value_error():
     mgr = TTSManager(engine="espeak")
     with pytest.raises(ValueError, match="Unsupported TTS engine"):
@@ -156,6 +180,25 @@ def test_prepare_text_preserves_terminal_punctuation_and_adds_period_when_missin
     assert mgr.prepare_text_for_tts("Great job!") == "Great job!"
 
 
+def test_prepare_text_preserves_snake_case_while_stripping_markdown_italics():
+    mgr = TTSManager(engine="piper", voice="libritts_r")
+    raw = "Check my_snake_case_var and foo_bar_baz with **bold**, __strong__, and _italic_!"
+    cleaned = mgr.prepare_text_for_tts(raw)
+
+    assert "my_snake_case_var" in cleaned
+    assert "foo_bar_baz" in cleaned
+    assert "with bold, strong, and italic!" in cleaned
+    assert "mysnakecase" not in cleaned
+    assert "foobar_baz" not in cleaned
+
+
+def test_prepare_text_converts_double_newlines_to_periods_without_double_dots():
+    mgr = TTSManager(engine="piper", voice="libritts_r")
+    raw = "First paragraph\n\nSecond paragraph.\n\nThird line\nFourth line"
+    cleaned = mgr.prepare_text_for_tts(raw)
+    assert cleaned == "First paragraph. Second paragraph. Third line Fourth line."
+
+
 # ---------------------------------------------------------------------------
 # Speech synthesis routing (mocked KittenTTS & Piper subprocess)
 # ---------------------------------------------------------------------------
@@ -166,9 +209,11 @@ def test_generate_speech_routes_to_kittentts():
     mgr.tts_instance = MagicMock()
     mgr.tts_instance.generate.return_value = [0.1, -0.2, 0.3]
 
-    audio = asyncio.run(mgr.generate_speech("**Hello** world"))
+    audio, sample_rate = asyncio.run(mgr.generate_speech("**Hello** world"))
     assert audio.dtype == np.float32
     assert np.allclose(audio, np.array([0.1, -0.2, 0.3], dtype=np.float32))
+    assert sample_rate == 24000
+    assert mgr.last_sample_rate == 24000
     mgr.tts_instance.generate.assert_called_once_with(
         "Hello world.", voice="expr-voice-4-f", speed=1.5
     )
@@ -205,12 +250,14 @@ def test_generate_speech_routes_to_piper_and_downmixes_stereo(monkeypatch, tmp_p
 
     stereo = np.array([[0.2, 0.6], [-0.4, -0.2]], dtype=np.float64)
     sf_mod = sys.modules["soundfile"]
-    monkeypatch.setattr(sf_mod, "read", MagicMock(return_value=(stereo, 22050)))
+    monkeypatch.setattr(sf_mod, "read", MagicMock(return_value=(stereo, 16000)))
 
-    audio = asyncio.run(mgr.generate_speech("Dr. Freeman"))
+    audio, sample_rate = asyncio.run(mgr.generate_speech("Dr. Freeman"))
     assert audio.dtype == np.float32
     assert audio.ndim == 1
     assert np.allclose(audio, np.array([0.4, -0.3], dtype=np.float32))
+    assert sample_rate == 16000
+    assert mgr.last_sample_rate == 16000
     assert not fake_wav.exists()  # temp wav cleaned up
 
     # Verify piper received cleaned UTF-8 text on stdin and expected flags
