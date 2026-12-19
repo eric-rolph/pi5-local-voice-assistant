@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
@@ -14,6 +15,7 @@ import pyaudio
 import soundfile as sf
 
 DEFAULT_SILENCE_THRESHOLD = 1000.0
+DEFAULT_SILENCE_DURATION = 2.0
 DEFAULT_SILENCE_CHUNKS = 20
 DEFAULT_MIN_CHUNKS_BEFORE_SILENCE = 10
 
@@ -66,24 +68,103 @@ def is_silence_chunk(
     return compute_chunk_peak(raw_pcm) < threshold
 
 
+def compute_silence_chunk_limit(
+    sample_rate: int,
+    chunk_size: int,
+    silence_duration: float = DEFAULT_SILENCE_DURATION,
+) -> int:
+    """Compute consecutive silent chunks matching ``sample_rate / chunk_size * silence_duration``."""
+    if sample_rate <= 0 or chunk_size <= 0 or silence_duration <= 0:
+        return DEFAULT_SILENCE_CHUNKS
+    return max(1, int(round((sample_rate / chunk_size) * silence_duration)))
+
+
+def resolve_vad_settings(
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    audio_config: Optional[Dict[str, Any]] = None,
+    pipeline_config: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, float, int]:
+    """Derive ``(vad_enabled, silence_threshold, silence_chunk_limit)`` from YAML config."""
+    resolved_audio = audio_config
+    resolved_pipeline = pipeline_config
+    if config is not None:
+        if "audio" in config or "pipeline" in config:
+            if resolved_audio is None:
+                resolved_audio = config.get("audio", {})
+            if resolved_pipeline is None:
+                resolved_pipeline = config.get("pipeline", {})
+        elif resolved_audio is None:
+            resolved_audio = config
+
+    audio_cfg = resolved_audio or {}
+    pipeline_cfg = resolved_pipeline or {}
+
+    vad_enabled = bool(audio_cfg.get("vad_enabled", True))
+    silence_threshold = float(
+        audio_cfg.get("silence_threshold", DEFAULT_SILENCE_THRESHOLD)
+    )
+    sample_rate = int(audio_cfg.get("sample_rate", 16000))
+    chunk_size = int(audio_cfg.get("chunk_size", 1024))
+    silence_duration = float(
+        pipeline_cfg.get(
+            "silence_duration",
+            audio_cfg.get("silence_duration", DEFAULT_SILENCE_DURATION),
+        )
+    )
+    silence_chunk_limit = compute_silence_chunk_limit(
+        sample_rate=sample_rate,
+        chunk_size=chunk_size,
+        silence_duration=silence_duration,
+    )
+    return vad_enabled, silence_threshold, silence_chunk_limit
+
+
 def record_audio_sync(
     audio: Any,
-    button: Any,
     audio_config: Dict[str, Any],
+    stop_event: Optional[threading.Event] = None,
     logger: Optional[logging.Logger] = None,
-    silence_threshold: float = DEFAULT_SILENCE_THRESHOLD,
-    silence_chunk_limit: int = DEFAULT_SILENCE_CHUNKS,
+    silence_threshold: Optional[float] = None,
+    silence_chunk_limit: Optional[int] = None,
     min_chunks_before_silence: int = DEFAULT_MIN_CHUNKS_BEFORE_SILENCE,
+    pipeline_config: Optional[Dict[str, Any]] = None,
+    config: Optional[Dict[str, Any]] = None,
+    vad_enabled: Optional[bool] = None,
 ) -> str:
     """Blocking microphone capture meant to run on a worker thread.
 
-    Stops when the button is released, max_record_duration elapses, or sustained
-    silence is detected after the initial warm-up frames.
+    Stops when ``stop_event`` is set (button released), ``max_record_duration`` elapses,
+    or sustained silence is detected after the initial warm-up frames.
+    Never touches GPIO/Debouncer state from this worker thread.
     """
-    sample_rate = audio_config["sample_rate"]
-    channels = audio_config["channels"]
-    chunk_size = audio_config["chunk_size"]
-    max_duration = audio_config["max_record_duration"]
+    effective_audio_cfg = (
+        config.get("audio", audio_config) if config is not None else audio_config
+    )
+    effective_pipeline_cfg = (
+        config.get("pipeline", pipeline_config)
+        if config is not None
+        else pipeline_config
+    )
+
+    sample_rate = effective_audio_cfg["sample_rate"]
+    channels = effective_audio_cfg["channels"]
+    chunk_size = effective_audio_cfg["chunk_size"]
+    max_duration = effective_audio_cfg["max_record_duration"]
+
+    cfg_vad_enabled, cfg_threshold, cfg_chunk_limit = resolve_vad_settings(
+        audio_config=effective_audio_cfg,
+        pipeline_config=effective_pipeline_cfg,
+    )
+    effective_vad = cfg_vad_enabled if vad_enabled is None else bool(vad_enabled)
+    effective_threshold = (
+        cfg_threshold if silence_threshold is None else float(silence_threshold)
+    )
+    effective_chunk_limit = (
+        cfg_chunk_limit
+        if silence_chunk_limit is None
+        else int(silence_chunk_limit)
+    )
 
     stream = audio.open(
         format=pyaudio.paInt16,
@@ -100,19 +181,20 @@ def record_audio_sync(
         if logger:
             logger.info("🔴 Recording... (speak now)")
         while time.time() - start_time < max_duration:
-            button.update()
-            if button.rose:  # Button released
+            if stop_event is not None and stop_event.is_set():
                 break
 
             data = stream.read(chunk_size, exception_on_overflow=False)
             frames.append(data)
 
             # Reset per-recording silence counter to avoid premature cutoffs
-            if len(frames) > min_chunks_before_silence and is_silence_chunk(
-                data, threshold=silence_threshold
+            if (
+                effective_vad
+                and len(frames) > min_chunks_before_silence
+                and is_silence_chunk(data, threshold=effective_threshold)
             ):
                 silence_count += 1
-                if silence_count > silence_chunk_limit:  # ~2 seconds of silence
+                if silence_count > effective_chunk_limit:
                     break
             else:
                 silence_count = 0

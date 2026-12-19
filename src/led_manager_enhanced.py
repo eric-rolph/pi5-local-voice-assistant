@@ -329,6 +329,10 @@ class LEDManager:
 
     # === PRIVATE ANIMATION METHODS ===
 
+    async def stop_animation(self):
+        """Stop and await any currently running LED animation task."""
+        await self._stop_current_animation()
+
     async def _stop_current_animation(self):
         """Stop any running animation"""
         if self.current_animation_task and not self.current_animation_task.done():
@@ -337,6 +341,7 @@ class LEDManager:
                 await self.current_animation_task
             except asyncio.CancelledError:
                 pass
+        self.current_animation_task = None
         self.thinking_stop_event.set()
 
     async def _breathing_animation(self, base_color: Tuple[int, int, int]):

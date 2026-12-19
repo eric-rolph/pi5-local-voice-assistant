@@ -19,9 +19,23 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "channels": 1,
         "chunk_size": 1024,
         "max_record_duration": 10,
+        "silence_threshold": 1000,
+        "vad_enabled": True,
     },
-    "hardware": {"voice_bonnet": {"button_pin": "D17"}},
-    "llm": {"default_model": "gemma2:2b-instruct-q4_K_M"},
+    "hardware": {
+        "voice_bonnet": {
+            "button_pin": "D17",
+            "audio_device": "plughw:0,0",
+        }
+    },
+    "llm": {"default_model": "gemma2:2b-instruct-q4_0"},
+    "pipeline": {
+        "silence_duration": 2.0,
+        "stt_timeout": 10,
+        "llm_timeout": 10,
+        "tts_timeout": 10,
+        "total_timeout": 45,
+    },
     "tts": {"device": "cpu", "voice": "default"},
     "logging": {"level": "INFO"},
 }

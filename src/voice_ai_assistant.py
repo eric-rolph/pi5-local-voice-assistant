@@ -46,9 +46,11 @@ try:
         AudioChunk,
         STTResult,
         compute_chunk_peak,
+        compute_silence_chunk_limit,
         is_silence_chunk,
         process_stt,
         record_audio_sync,
+        resolve_vad_settings,
         update_running_average,
     )
     from .audio_playback import (
@@ -57,8 +59,10 @@ try:
         cleanup_temp_file,
         normalize_and_quantize_pcm16,
         play_wav_file,
+        play_wav_with_waveform,
         synthesize_and_play,
         synthesize_and_play_with_waveform,
+        synthesize_to_wav,
         write_wav_temp_file,
     )
     from .config_loader import (
@@ -82,6 +86,7 @@ try:
         FALLBACK_ERROR_RESPONSE,
         SENTENCE_BOUNDARY_RE,
         TEMPLATE_ARTIFACTS,
+        build_chat_messages,
         build_llm_options,
         clean_llm_response,
         extract_chunk_text,
@@ -104,9 +109,11 @@ except ImportError:
         AudioChunk,
         STTResult,
         compute_chunk_peak,
+        compute_silence_chunk_limit,
         is_silence_chunk,
         process_stt,
         record_audio_sync,
+        resolve_vad_settings,
         update_running_average,
     )
     from audio_playback import (
@@ -115,8 +122,10 @@ except ImportError:
         cleanup_temp_file,
         normalize_and_quantize_pcm16,
         play_wav_file,
+        play_wav_with_waveform,
         synthesize_and_play,
         synthesize_and_play_with_waveform,
+        synthesize_to_wav,
         write_wav_temp_file,
     )
     from config_loader import (
@@ -140,6 +149,7 @@ except ImportError:
         FALLBACK_ERROR_RESPONSE,
         SENTENCE_BOUNDARY_RE,
         TEMPLATE_ARTIFACTS,
+        build_chat_messages,
         build_llm_options,
         clean_llm_response,
         extract_chunk_text,
@@ -157,6 +167,11 @@ except ImportError:
         match_voice_command,
         select_startup_greeting,
     )
+
+DEFAULT_STT_TIMEOUT = 10.0
+DEFAULT_LLM_TIMEOUT = 10.0
+DEFAULT_TTS_TIMEOUT = 10.0
+DEFAULT_TOTAL_TIMEOUT = 45.0
 
 
 class VoiceAIAssistant:
@@ -189,6 +204,12 @@ class VoiceAIAssistant:
         self.audio_queue = queue.Queue()
         self.is_recording = False
         self.is_processing = False
+        self.is_speaking = False
+        self._recording_stop_event = threading.Event()
+        self._speech_task: Optional[asyncio.Task[Any]] = None
+        self._barge_in_task: Optional[asyncio.Task[Any]] = None
+        self._speech_interrupted = False
+        self._suppress_tts_stats = False
 
         # GPIO setup for Voice Bonnet
         self.button_pin = digitalio.DigitalInOut(
@@ -301,6 +322,72 @@ class VoiceAIAssistant:
             },
         )
 
+    def _get_pipeline_timeout(self, key: str, default: float) -> float:
+        """Read a positive timeout value from ``config['pipeline']`` with safe fallback."""
+        config = getattr(self, "config", None) or {}
+        pipeline_cfg = config.get("pipeline", {}) if isinstance(config, dict) else {}
+        value = pipeline_cfg.get(key, default)
+        try:
+            parsed = float(value)
+            return parsed if parsed > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    def _get_audio_device(self) -> str:
+        """Return configured ALSA playback device from ``hardware.voice_bonnet.audio_device``."""
+        config = getattr(self, "config", None) or {}
+        return (
+            config.get("hardware", {})
+            .get("voice_bonnet", {})
+            .get("audio_device", DEFAULT_ALSA_DEVICE)
+        )
+
+    def _get_recording_stop_event(self) -> threading.Event:
+        """Return the active recording stop event, initializing lazily if needed."""
+        event = getattr(self, "_recording_stop_event", None)
+        if event is None:
+            event = threading.Event()
+            self._recording_stop_event = event
+        return event
+
+    def cancel_speaking(self) -> bool:
+        """Cancel active TTS playback/streaming when the button is pressed (barge-in)."""
+        speech_task = getattr(self, "_speech_task", None)
+        if speech_task is not None and not speech_task.done():
+            self._barge_in_task = speech_task
+            speech_task.cancel()
+            if getattr(self, "logger", None):
+                self.logger.info("🛑 Button barge-in: cancelling active TTS playback")
+            return True
+        return False
+
+    async def _run_speech_task(self, coro: Any) -> Any:
+        """Run a speech/streaming coroutine as a cancellable task for button barge-in."""
+        task = asyncio.create_task(coro)
+        self._speech_task = task
+        self._speech_interrupted = False
+        self.is_speaking = True
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if getattr(self, "_barge_in_task", None) is task:
+                self._barge_in_task = None
+                self._speech_interrupted = True
+                if getattr(self, "logger", None):
+                    self.logger.info("🛑 TTS playback interrupted by button barge-in")
+                return None
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            raise
+        finally:
+            if getattr(self, "_speech_task", None) is task:
+                self._speech_task = None
+            self.is_speaking = False
+
     async def run(self):
         """Main event loop - wait for button presses and handle voice interactions."""
         await self.led_manager.show_success(1.0)
@@ -313,7 +400,16 @@ class VoiceAIAssistant:
 
                 if self.button.fell:
                     self.stats["button_presses"] += 1
-                    asyncio.create_task(self._handle_button_press())
+                    if getattr(self, "is_speaking", False):
+                        self.cancel_speaking()
+                    elif not self.is_processing:
+                        stop_event = self._get_recording_stop_event()
+                        if stop_event.is_set():
+                            self._recording_stop_event = threading.Event()
+                        asyncio.create_task(self._handle_button_press())
+
+                if self.button.rose and self.is_recording:
+                    self._get_recording_stop_event().set()
 
                 await asyncio.sleep(0.01)  # 100Hz polling
         except KeyboardInterrupt:
@@ -329,59 +425,101 @@ class VoiceAIAssistant:
 
         self.is_processing = True
         start_time = time.time()
+        total_timeout = self._get_pipeline_timeout("total_timeout", DEFAULT_TOTAL_TIMEOUT)
 
         try:
-            self.logger.info("🎙️ Button pressed - Recording audio...")
-            await self.led_manager.show_listening()
-
-            audio_file = await self._record_audio()
-            transcript = await self._process_stt(audio_file)
-            if not transcript.text.strip():
-                self.logger.warning("🔇 No speech detected")
-                return
-
-            self.logger.info(f"📝 Transcript: {transcript.text}")
-
-            if await self._handle_voice_commands(transcript.text):
-                return
-
-            await self._stream_llm_and_speak(transcript.text)
-
-            total_time = time.time() - start_time
-            self.stats["successful_queries"] += 1
-            self.logger.info(f"✅ Voice interaction completed in {total_time:.2f}s")
+            await asyncio.wait_for(
+                self._run_voice_interaction(start_time),
+                timeout=total_timeout,
+            )
+        except asyncio.TimeoutError:
+            self.stats["failed_queries"] += 1
+            self.logger.error(f"⏱️ Voice interaction timed out after {total_timeout:.1f}s")
         except Exception as e:
             self.stats["failed_queries"] += 1
             self.logger.error(f"❌ Voice interaction failed: {e}")
         finally:
             self.is_processing = False
+            self.is_recording = False
+            self.is_speaking = False
             await self.led_manager.show_idle()
+
+    async def _run_voice_interaction(self, start_time: float) -> None:
+        self.logger.info("🎙️ Button pressed - Recording audio...")
+        stop_event = self._get_recording_stop_event()
+        if stop_event.is_set():
+            self._recording_stop_event = threading.Event()
+        self.is_recording = True
+        try:
+            await self.led_manager.show_listening()
+            audio_file = await self._record_audio()
+        finally:
+            self.is_recording = False
+
+        transcript = await self._process_stt(audio_file)
+        if not transcript.text.strip():
+            self.logger.warning("🔇 No speech detected")
+            return
+
+        self.logger.info(f"📝 Transcript: {transcript.text}")
+
+        if await self._handle_voice_commands(transcript.text):
+            return
+
+        await self._stream_llm_and_speak(transcript.text)
+        if getattr(self, "_speech_interrupted", False):
+            return
+
+        total_time = time.time() - start_time
+        self.stats["successful_queries"] += 1
+        self.logger.info(f"✅ Voice interaction completed in {total_time:.2f}s")
 
     def _record_audio_sync(self) -> str:
         """Blocking audio capture run on a worker thread so the asyncio loop stays responsive."""
         return record_audio_sync(
             audio=self.audio,
-            button=self.button,
             audio_config=self.config["audio"],
+            pipeline_config=self.config.get("pipeline", {}),
+            stop_event=self._get_recording_stop_event(),
             logger=self.logger,
         )
 
     async def _record_audio(self) -> str:
         """Record audio from Voice Bonnet microphone without blocking the asyncio loop."""
+        stop_event = self._get_recording_stop_event()
+        self.is_recording = True
+        completed_normally = False
         try:
-            return await asyncio.to_thread(self._record_audio_sync)
+            result = await asyncio.to_thread(self._record_audio_sync)
+            completed_normally = True
+            return result
         except Exception as e:
             self.logger.error(f"❌ Audio recording failed: {e}")
             raise
+        finally:
+            self.is_recording = False
+            if completed_normally:
+                stop_event.clear()
+            else:
+                stop_event.set()
+                self._recording_stop_event = threading.Event()
 
     async def _process_stt(self, audio_file: str) -> STTResult:
         """Ultra-fast speech-to-text with INT8 quantized Parakeet-TDT."""
-        return await process_stt(
-            stt_model=self.stt_model,
-            audio_file=audio_file,
-            stats=self.stats,
-            logger=self.logger,
-        )
+        stt_timeout = self._get_pipeline_timeout("stt_timeout", DEFAULT_STT_TIMEOUT)
+        try:
+            return await asyncio.wait_for(
+                process_stt(
+                    stt_model=self.stt_model,
+                    audio_file=audio_file,
+                    stats=self.stats,
+                    logger=self.logger,
+                ),
+                timeout=stt_timeout,
+            )
+        except asyncio.TimeoutError:
+            self.logger.error(f"⏱️ STT timed out after {stt_timeout:.1f}s")
+            raise
 
     async def _handle_voice_commands(self, text: str) -> bool:
         """Handle special voice commands like 'swap model'."""
@@ -433,19 +571,23 @@ class VoiceAIAssistant:
     async def _process_llm(self, text: str) -> str:
         """Generate LLM response using Ollama."""
         start_time = time.time()
+        llm_timeout = self._get_pipeline_timeout("llm_timeout", DEFAULT_LLM_TIMEOUT)
 
         try:
             self.logger.info(f"🧠 Processing with {self.current_llm_model}...")
             await self.led_manager.show_thinking()
 
             system_prompt, options = self._build_llm_options()
-            prompt = format_gemma_prompt(system_prompt, text)
+            messages = build_chat_messages(system_prompt, text)
 
-            response = await asyncio.to_thread(
-                self.ollama_client.generate,
-                model=self.current_llm_model,
-                prompt=prompt,
-                options=options,
+            response = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self.ollama_client.chat,
+                    model=self.current_llm_model,
+                    messages=messages,
+                    options=options,
+                ),
+                timeout=llm_timeout,
             )
 
             processing_time = time.time() - start_time
@@ -455,7 +597,7 @@ class VoiceAIAssistant:
                 processing_time,
             )
 
-            response_text = self._clean_llm_response(response["response"])
+            response_text = self._clean_llm_response(extract_chunk_text(response))
             self.logger.info(f"🧠 LLM response ({processing_time:.2f}s): {response_text}...")
             return response_text
         except Exception as e:
@@ -468,17 +610,35 @@ class VoiceAIAssistant:
         await self.led_manager.show_thinking()
 
         system_prompt, options = self._build_llm_options()
-        prompt = format_gemma_prompt(system_prompt, text)
+        messages = build_chat_messages(system_prompt, text)
+        llm_timeout = self._get_pipeline_timeout("llm_timeout", DEFAULT_LLM_TIMEOUT)
+        tts_timeout = self._get_pipeline_timeout("tts_timeout", DEFAULT_TTS_TIMEOUT)
+        device = self._get_audio_device()
 
-        full_text = await stream_llm_sentences(
-            ollama_client=self.ollama_client,
-            model=self.current_llm_model,
-            prompt=prompt,
-            options=options,
-            on_sentence=self._synthesize_and_play_with_waveform,
-            clean_fn=self._clean_llm_response,
-            logger=self.logger,
-        )
+        if "_synthesize_and_play_with_waveform" in self.__dict__:
+            coro = stream_llm_sentences(
+                ollama_client=self.ollama_client,
+                model=self.current_llm_model,
+                prompt=text,
+                options=options,
+                on_sentence=self._synthesize_and_play_with_waveform,
+                clean_fn=self._clean_llm_response,
+                logger=self.logger,
+                messages=messages,
+                llm_timeout=llm_timeout,
+            )
+        else:
+            coro = self._stream_llm_and_speak_decoupled(
+                messages=messages,
+                options=options,
+                llm_timeout=llm_timeout,
+                tts_timeout=tts_timeout,
+                device=device,
+            )
+
+        full_text = await self._run_speech_task(coro)
+        if getattr(self, "_speech_interrupted", False):
+            return ""
 
         processing_time = time.time() - start_time
         self.stats["avg_llm_time"] = update_running_average(
@@ -486,26 +646,159 @@ class VoiceAIAssistant:
             self.stats["successful_queries"],
             processing_time,
         )
-        return full_text
+        return full_text or ""
+
+    async def _stream_llm_and_speak_decoupled(
+        self,
+        messages: list[Dict[str, str]],
+        options: Dict[str, Any],
+        llm_timeout: float,
+        tts_timeout: float,
+        device: str,
+    ) -> str:
+        """Decouple sentence synthesis from sequential ALSA playback across sentences."""
+        sentence_queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        playback_queue: asyncio.Queue[Optional[tuple[str, float]]] = asyncio.Queue(
+            maxsize=2
+        )
+        query_tts_time = 0.0
+        tts_sentence_count = 0
+
+        async def enqueue_sentence(sentence: str) -> None:
+            await sentence_queue.put(sentence)
+
+        async def stream_task_fn() -> str:
+            try:
+                return await stream_llm_sentences(
+                    ollama_client=self.ollama_client,
+                    model=self.current_llm_model,
+                    prompt="",
+                    options=options,
+                    on_sentence=enqueue_sentence,
+                    clean_fn=self._clean_llm_response,
+                    logger=self.logger,
+                    messages=messages,
+                    llm_timeout=llm_timeout,
+                )
+            finally:
+                await sentence_queue.put(None)
+
+        async def synthesizer_fn() -> None:
+            try:
+                while True:
+                    sentence = await sentence_queue.get()
+                    if sentence is None:
+                        break
+                    try:
+                        wav_path, synth_elapsed = await asyncio.wait_for(
+                            synthesize_to_wav(self.tts_manager, sentence),
+                            timeout=tts_timeout,
+                        )
+                    except asyncio.TimeoutError:
+                        raise
+                    except Exception as exc:
+                        self.logger.error(f"❌ TTS waveform synthesis failed: {exc}")
+                        await self.led_manager.show_speaking()
+                        await asyncio.sleep(2)
+                        continue
+
+                    try:
+                        await playback_queue.put((wav_path, synth_elapsed))
+                    except BaseException:
+                        cleanup_temp_file(wav_path)
+                        raise
+            finally:
+                await playback_queue.put(None)
+
+        stream_task = asyncio.create_task(stream_task_fn())
+        synthesizer_task = asyncio.create_task(synthesizer_fn())
+
+        try:
+            while True:
+                item = await playback_queue.get()
+                if item is None:
+                    break
+                wav_path, synth_elapsed = item
+                try:
+                    play_elapsed = await asyncio.wait_for(
+                        play_wav_with_waveform(
+                            wav_path,
+                            led_manager=self.led_manager,
+                            device=device,
+                            cleanup=True,
+                        ),
+                        timeout=tts_timeout,
+                    )
+                    query_tts_time += synth_elapsed + play_elapsed
+                    tts_sentence_count += 1
+                except asyncio.TimeoutError:
+                    cleanup_temp_file(wav_path)
+                    raise
+                except Exception as exc:
+                    cleanup_temp_file(wav_path)
+                    self.logger.error(f"❌ TTS waveform playback failed: {exc}")
+                    await self.led_manager.show_speaking()
+                    await asyncio.sleep(2)
+
+            await synthesizer_task
+            full_text = await stream_task
+
+            if tts_sentence_count > 0:
+                self.stats["avg_tts_time"] = update_running_average(
+                    self.stats["avg_tts_time"],
+                    self.stats["successful_queries"],
+                    query_tts_time,
+                )
+
+            return full_text
+        finally:
+            for task in (stream_task, synthesizer_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stream_task, synthesizer_task, return_exceptions=True)
+            while not playback_queue.empty():
+                leftover = playback_queue.get_nowait()
+                if leftover is not None:
+                    cleanup_temp_file(leftover[0])
 
     async def _synthesize_and_play(self, text: str):
         """Generate speech and play through Voice Bonnet using TTS Manager."""
-        await synthesize_and_play(
-            tts_manager=self.tts_manager,
-            text=text,
-            stats=self.stats,
-            logger=self.logger,
+        tts_timeout = self._get_pipeline_timeout("tts_timeout", DEFAULT_TTS_TIMEOUT)
+        coro = asyncio.wait_for(
+            synthesize_and_play(
+                tts_manager=self.tts_manager,
+                text=text,
+                stats=self.stats,
+                logger=self.logger,
+                device=self._get_audio_device(),
+                update_stats=not getattr(self, "_suppress_tts_stats", False),
+            ),
+            timeout=tts_timeout,
         )
+        if getattr(self, "_speech_task", None) is None:
+            await self._run_speech_task(coro)
+        else:
+            await coro
 
     async def _synthesize_and_play_with_waveform(self, text: str):
         """Generate speech and play with waveform LED visualization."""
-        await synthesize_and_play_with_waveform(
-            tts_manager=self.tts_manager,
-            led_manager=self.led_manager,
-            text=text,
-            stats=self.stats,
-            logger=self.logger,
+        tts_timeout = self._get_pipeline_timeout("tts_timeout", DEFAULT_TTS_TIMEOUT)
+        coro = asyncio.wait_for(
+            synthesize_and_play_with_waveform(
+                tts_manager=self.tts_manager,
+                led_manager=self.led_manager,
+                text=text,
+                stats=self.stats,
+                logger=self.logger,
+                device=self._get_audio_device(),
+                update_stats=not getattr(self, "_suppress_tts_stats", False),
+            ),
+            timeout=tts_timeout,
         )
+        if getattr(self, "_speech_task", None) is None:
+            await self._run_speech_task(coro)
+        else:
+            await coro
 
     def _get_cpu_temperature(self) -> float:
         """Get Raspberry Pi CPU temperature."""
@@ -525,15 +818,26 @@ class VoiceAIAssistant:
 
     async def speak_greeting(self, greeting_text):
         """Speak the startup greeting with waveform visualization."""
+        self._suppress_tts_stats = True
         try:
             await self._synthesize_and_play_with_waveform(greeting_text)
-            self.logger.info(f"🗣️ Startup greeting played: {greeting_text}")
+            if not getattr(self, "_speech_interrupted", False):
+                self.logger.info(f"🗣️ Startup greeting played: {greeting_text}")
         except Exception as e:
             self.logger.error(f"❌ Failed to play startup greeting: {e}")
+        finally:
+            self._suppress_tts_stats = False
 
     async def _cleanup(self):
         """Clean up resources."""
         self.logger.info("🧹 Cleaning up resources...")
+        speech_task = getattr(self, "_speech_task", None)
+        if speech_task is not None and not speech_task.done():
+            speech_task.cancel()
+            try:
+                await speech_task
+            except BaseException:
+                pass
         self.led_manager.cleanup()
 
         if hasattr(self, "audio") and self.audio:
