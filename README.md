@@ -6,8 +6,6 @@
 
 An offline voice assistant for the Raspberry Pi 5 and the Adafruit Voice Bonnet. Hold the button, ask a question, and it answers out loud. Speech recognition, the language model and speech synthesis all run on the Pi, with no cloud API calls and no API key.
 
-**Before you buy parts:** the installer was repaired in December 2026, but a full install hasn't been confirmed on a real Pi 5 yet. [Details](#installation).
-
 ## Demo
 
 [![Voice Assistant Demo](https://img.youtube.com/vi/ga9IAmZrm20/maxresdefault.jpg)](https://www.youtube.com/shorts/ga9IAmZrm20)
@@ -42,12 +40,12 @@ With the Pi unplugged, press the bonnet onto the Pi's GPIO header. There is noth
 
 ## Installation
 
-> [!IMPORTANT]
-> **Not yet confirmed on a real Pi 5.** The installer was repaired in December 2026. The package versions were checked for a 64-bit Raspberry Pi, and the speech parts ran on a PC, but a full install on a Pi hasn't been confirmed since. If the installer stops, the reason is in `install.log`.
+> [!NOTE]
+> Last checked on 23 December 2026 with a full install on a 16 GB Pi 5, 64-bit Raspberry Pi OS (Debian 12) and Python 3.11. If the installer stops, the reason is in `install.log`.
 
 ### Before you start
 
-1. Install the bonnet's sound driver by following Adafruit's [audio setup guide](https://learn.adafruit.com/adafruit-voice-bonnet/audio-setup).
+1. Turn on the bonnet's sound driver, which current Raspberry Pi OS already includes: add `dtoverlay=wm8960-soundcard` to `/boot/firmware/config.txt` and restart. If the card doesn't appear, follow Adafruit's [audio setup guide](https://learn.adafruit.com/adafruit-voice-bonnet/audio-setup).
 2. Run `aplay -l` and note the bonnet's card number. If it isn't 0, change `plughw:0,0` in `config/voice_ai_config.yaml` to match. Card 3 is `plughw:3,0`.
 3. Check that `python3 --version` shows 3.11, 3.12 or 3.13. The pinned packages were checked for those versions only.
 
@@ -214,12 +212,20 @@ journalctl -u voice-assistant -f
 | **The installer stops** | Read the end of `install.log` for the reason |
 | **`Voice model not found`** | Put that voice's two files in `models/piper/`, or change `tts.voice` to a voice you have |
 | **The first start fails** | Check the internet connection. It has to download the speech model once |
-| **No sound** | Check the speaker plug, the volume in `alsamixer`, and the card number with `aplay -l`. Then try the sound test below |
+| **No sound** | Check the speaker plug, the volume in `alsamixer`, and the card number with `aplay -l`. Then switch on the outputs and try the sound test, both below |
 | **It doesn't hear you** | Check the bonnet's on/off switch, which turns its audio off. The program records from the system's default microphone |
 | **The button does nothing** | Check that the bonnet is pressed fully onto the header. `pinctrl get 17` shows the button's pin |
 | **The lights stay off** | Check that your user is allowed to use GPIO, or test once with `sudo` |
 | **Slow answers** | Say "check temperature", or run `vcgencmd measure_temp`. A hot Pi slows down |
 | **Ollama connection failed** | Start it with the commands below |
+
+The outputs of the bonnet's sound chip can start switched off. Turn them on with your own card number in place of the 2, then save the setting:
+
+```bash
+amixer -c 2 sset 'Left Output Mixer PCM' on
+amixer -c 2 sset 'Right Output Mixer PCM' on
+sudo alsactl store
+```
 
 Test the sound. Use your own card number in place of the first 0:
 
