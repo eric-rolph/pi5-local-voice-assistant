@@ -1,12 +1,12 @@
 # Local Voice Assistant for Raspberry Pi 5
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.11 or 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11, 3.12 or 3.13](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/downloads/)
 [![Raspberry Pi 5](https://img.shields.io/badge/Raspberry%20Pi-5-red.svg)](https://www.raspberrypi.com/)
 
 An offline voice assistant for the Raspberry Pi 5 and the Adafruit Voice Bonnet. Hold the button, ask a question, and it answers out loud. Speech recognition, the language model and speech synthesis all run on the Pi, with no cloud API calls and no API key.
 
-**Before you buy parts:** the installer can't finish at the moment. [See why](#installation).
+**Before you buy parts:** the installer was repaired in December 2026, but a full install hasn't been confirmed on a real Pi 5 yet. [Details](#installation).
 
 ## Demo
 
@@ -42,14 +42,14 @@ With the Pi unplugged, press the bonnet onto the Pi's GPIO header. There is noth
 
 ## Installation
 
-> [!WARNING]
-> **The installer can't finish at the moment** (checked in December 2026). Some versions pinned in `requirements.txt` conflict with each other or are no longer published, so `pip` rejects the list. The GLaDOS voice is also missing from the address that `install.sh` downloads it from. When the installer stops, the reason is in `install.log`.
+> [!IMPORTANT]
+> **Not yet confirmed on a real Pi 5.** The installer was repaired in December 2026. The package versions were checked for a 64-bit Raspberry Pi, and the speech parts ran on a PC, but a full install on a Pi hasn't been confirmed since. If the installer stops, the reason is in `install.log`.
 
 ### Before you start
 
 1. Install the bonnet's sound driver by following Adafruit's [audio setup guide](https://learn.adafruit.com/adafruit-voice-bonnet/audio-setup).
 2. Run `aplay -l` and note the bonnet's card number. If it isn't 0, change `plughw:0,0` in `config/voice_ai_config.yaml` to match. Card 3 is `plughw:3,0`.
-3. Check that `python3 --version` shows 3.11 or 3.12. The pinned packages don't support older or newer versions.
+3. Check that `python3 --version` shows 3.11, 3.12 or 3.13. The pinned packages were checked for those versions only.
 
 ### Automated install
 
@@ -61,7 +61,7 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`install.sh` installs the system packages, creates `voice_ai_env`, installs `requirements.txt`, sets up Ollama (which runs the language model) and pulls `gemma2:2b-instruct-q4_0`, tries to download the GLaDOS voice for Piper (which does the speaking), copies `config/secrets.py.example` to `config/secrets.py`, and generates `start_assistant.sh`.
+`install.sh` installs the system packages, creates `voice_ai_env`, installs `requirements.txt`, sets up Ollama (which runs the language model) and pulls `gemma2:2b-instruct-q4_0`, downloads the LibriTTS-R voice for Piper (which does the speaking), copies `config/secrets.py.example` to `config/secrets.py`, and generates `start_assistant.sh`.
 
 ### Manual installation
 
@@ -74,7 +74,8 @@ chmod +x install.sh
 sudo apt update && sudo apt upgrade -y
 
 sudo apt install -y python3-pip python3-venv python3-dev git portaudio19-dev \
-    build-essential cmake libopenblas-dev libasound2-dev libsndfile1 ffmpeg
+    build-essential cmake libopenblas-dev libasound2-dev libsndfile1 ffmpeg \
+    swig liblgpio-dev
 ```
 
 #### 2. Python environment
@@ -104,7 +105,7 @@ To use the "swap model" voice command, pull a second model from the [Ollama libr
 mkdir -p models/piper
 cd models/piper
 
-# Option 1: LibriTTS-R (neutral English voice; set tts.voice: "libritts_r" in config/voice_ai_config.yaml)
+# Option 1: LibriTTS-R (neutral English voice, the default)
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx.json
 
@@ -115,7 +116,7 @@ wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_
 cd ../..
 ```
 
-Then set `tts.voice` in `config/voice_ai_config.yaml` to the voice you downloaded. The default is `glados`, but `glados.onnx` and `glados.onnx.json` are not hosted in `rhasspy/piper-voices`. To use that voice, put both files in `models/piper/` yourself.
+There is no official download for a GLaDOS voice, so the installer skips it. The [voice guide](models/piper/README.md) explains how to add your own files.
 
 #### 5. Settings
 
@@ -210,7 +211,7 @@ journalctl -u voice-assistant -f
 
 | Problem | What to try |
 | --- | --- |
-| **The installer stops** | Read the end of `install.log`, and see the warning under [Installation](#installation) |
+| **The installer stops** | Read the end of `install.log` for the reason |
 | **`Voice model not found`** | Put that voice's two files in `models/piper/`, or change `tts.voice` to a voice you have |
 | **The first start fails** | Check the internet connection. It has to download the speech model once |
 | **No sound** | Check the speaker plug, the volume in `alsamixer`, and the card number with `aplay -l`. Then try the sound test below |
@@ -246,9 +247,9 @@ llm:
   max_tokens: 500
   temperature: 0.1
 
-tts_engine: "piper"  # Or kittentts
+tts_engine: "piper"  # Or kittentts, which needs an extra install (see below)
 tts:
-  voice: "glados"  # Options: glados, libritts_r, lessac
+  voice: "libritts_r"  # Options: libritts_r, lessac, glados (your own files)
 
 audio:
   sample_rate: 22050
@@ -261,6 +262,17 @@ hardware:
 ```
 
 The program doesn't read every key in that file yet. Changing `tts.speed`, `tts.volume`, `stt.quantization`, `pipeline.cpu_affinity` or `llm.large_model` has no effect.
+
+### Use KittenTTS instead of Piper
+
+KittenTTS is optional and needs Python 3.11 or 3.12. It brings in PyTorch, so it is a much larger install. In the project folder:
+
+```bash
+source voice_ai_env/bin/activate
+pip install -r requirements-kittentts.txt
+```
+
+Then set `tts_engine: "kittentts"` in `config/voice_ai_config.yaml`.
 
 ### Passwords and keys
 
@@ -281,7 +293,7 @@ Typical response times on a Raspberry Pi 5 (8 GB):
 
 - **Speech to text:** `onnx-asr` runs the INT8 (compressed) `nemo-parakeet-tdt-0.6b-v2` model on the CPU. It runs at 7.77x realtime on ARM SBCs, with sub-second transcription for short questions.
 - **Language model:** Ollama runs `gemma2:2b-instruct-q4_0` by default.
-- **Text to speech:** Piper by default, or KittenTTS. Three Piper voices are set up by name: `glados`, `libritts_r` and `lessac`.
+- **Text to speech:** Piper by default, or [KittenTTS](#use-kittentts-instead-of-piper). Three Piper voices are set up by name: `libritts_r` (the default), `lessac` and `glados`, which needs your own files.
 - **Greetings:** picked from time-aware, GLaDOS-style and random lists in `src/greeting_phrases.py`.
 
 ## Project structure
@@ -305,7 +317,10 @@ pi5-local-voice-assistant/
 │   └── piper/                  # Downloaded Piper .onnx and .onnx.json files
 ├── tests/                      # Unit tests (pytest)
 ├── install.sh                  # Automated Pi setup script
-├── requirements.txt
+├── requirements.in             # Packages the program imports (edit this one)
+├── requirements.txt            # Full pinned list, generated from requirements.in
+├── requirements-kittentts.txt  # Optional KittenTTS engine
+├── requirements-dev.txt        # For the unit tests
 ├── SECURITY.md
 ├── NOTICE.md
 └── LICENSE
@@ -316,6 +331,7 @@ pi5-local-voice-assistant/
 Run the unit tests (hardware is mocked, so you don't need a Pi):
 
 ```bash
+pip install -r requirements-dev.txt
 pytest tests/
 ```
 
