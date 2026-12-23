@@ -1,0 +1,8 @@
+# Runs the unit tests on any computer. The Pi hardware and AI packages are mocked.
+#
+#   pip install -r requirements-dev.txt
+#   pytest tests/
+numpy==2.2.6
+psutil==7.0.0
+pytest==9.2.0
+PyYAML==6.0.2

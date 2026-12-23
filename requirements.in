@@ -1,0 +1,33 @@
+# Packages the assistant imports itself. Edit this file, not requirements.txt.
+#
+# requirements.txt is the full list with every sub-dependency pinned. After a
+# change here, rebuild it (this checks that all versions fit together on a
+# 64-bit Raspberry Pi, and works on any computer that has uv):
+#
+#   uv pip compile requirements.in -o requirements.txt --python-version 3.11 --python-platform aarch64-manylinux_2_36
+
+# Voice Bonnet button and LEDs
+Adafruit-Blinka==8.64.0
+adafruit-circuitpython-debouncer==2.0.12
+adafruit-circuitpython-dotstar==2.2.17
+lgpio==0.2.2.0          # Blinka needs it on a Pi 5 but does not install it
+
+# Audio
+numpy==2.2.6
+PyAudio==0.2.14
+sounddevice==0.5.2
+soundfile==0.13.1
+
+# Speech recognition
+onnx-asr[cpu,hub]==0.7.0
+onnxruntime==1.22.1
+
+# Language model client
+ollama==0.5.3
+
+# Speech synthesis (KittenTTS is optional: see requirements-kittentts.txt)
+piper-tts==1.3.0
+
+# Settings and system information
+psutil==7.0.0
+PyYAML==6.0.2

@@ -2,30 +2,19 @@
 
 This directory contains ONNX voice models for the Piper TTS engine.
 
-## GLaDOS Voice Model
+## Default Voice: LibriTTS-R
 
-The GLaDOS voice model is required for authentic Portal-style text-to-speech.
-
-### Download Instructions
+`install.sh` downloads this voice. To get it by hand:
 
 ```bash
 # Navigate to this directory
 cd models/piper
 
-# Download GLaDOS voice model and config
-wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/glados/medium/glados.onnx
-wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/glados/medium/glados.onnx.json
-```
-
-### Alternative Voices
-
-You can also download other voices if you prefer:
-
-#### LibriTTS-R (High-quality neutral voice)
-```bash
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_r/medium/en_US-libritts_r-medium.onnx.json
 ```
+
+### Alternative Voices
 
 #### Lessac (Professional female voice)
 ```bash
@@ -33,12 +22,21 @@ wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/me
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
 ```
 
+#### GLaDOS (bring your own files)
+
+`install.sh` does not download a GLaDOS voice. The official Piper collection has none, and the ones that fans publish were trained on voice lines from Valve's Portal games, so their licence is unclear.
+
+If you have a GLaDOS voice made for Piper, put both files in this directory under these names, then set `tts.voice` to `glados`:
+
+- `glados.onnx`
+- `glados.onnx.json`
+
 ## Model Information
 
 - **Format**: ONNX (Open Neural Network Exchange)
 - **Size**: ~60MB per voice model
 - **Quality**: Medium quality (optimal for Raspberry Pi 5)
-- **License**: Creative Commons licenses (see individual model pages)
+- **License**: Differs per voice. LibriTTS-R is trained on CC BY 4.0 data; check the `MODEL_CARD` next to each model
 
 ## Using Different Voices
 
@@ -46,7 +44,7 @@ To change the voice, edit `config/voice_ai_config.yaml`:
 
 ```yaml
 tts:
-  voice: "glados"  # Options: glados, libritts_r, lessac
+  voice: "libritts_r"  # Options: libritts_r, lessac, glados
 ```
 
 ## Note

@@ -270,7 +270,7 @@ class VoiceAIAssistant:
 
     async def _init_tts_engine(self):
         """Initialize TTS engine based on configuration."""
-        tts_engine = self.config.get("tts_engine", "kittentts")
+        tts_engine = self.config.get("tts_engine", "piper")
         self.logger.info(f"🗣️ Initializing {tts_engine.upper()} TTS engine...")
 
         try:
