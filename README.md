@@ -1,50 +1,57 @@
 # Local Voice Assistant for Raspberry Pi 5
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11 or 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue.svg)](https://www.python.org/downloads/)
 [![Raspberry Pi 5](https://img.shields.io/badge/Raspberry%20Pi-5-red.svg)](https://www.raspberrypi.com/)
 
-Offline voice assistant for Raspberry Pi 5 and the Adafruit Voice Bonnet. Speech recognition, LLM inference, and speech synthesis all run on the Pi with no cloud API calls.
+An offline voice assistant for the Raspberry Pi 5 and the Adafruit Voice Bonnet. Hold the button, ask a question, and it answers out loud. Speech recognition, the language model and speech synthesis all run on the Pi, with no cloud API calls and no API key.
+
+**Before you buy parts:** the installer can't finish at the moment. [See why](#installation).
 
 ## Demo
 
 [![Voice Assistant Demo](https://img.youtube.com/vi/ga9IAmZrm20/maxresdefault.jpg)](https://www.youtube.com/shorts/ga9IAmZrm20)
 
-Watch on [YouTube Shorts](https://www.youtube.com/shorts/ga9IAmZrm20) to see button-triggered queries, spoken responses, and RGB LED feedback on hardware.
+Watch it on [YouTube Shorts](https://www.youtube.com/shorts/ga9IAmZrm20) to see button-triggered questions, spoken answers and the RGB lights on real hardware.
 
-## Pipeline and Features
+> [!NOTE]
+> **You need internet to install it and for the first start,** which downloads the speech model (about 650 MB). After that it works offline. When the Pi is online, the model library still checks Hugging Face for a newer model at each start.
+>
+> **Your questions are saved as text on the Pi,** in `logs/voice_ai.log`. The audio recording is deleted once it has been turned into text.
 
-### Speech and Language Pipeline
-- **STT**: `onnx-asr` running INT8 quantized `nemo-parakeet-tdt-0.6b-v2` on CPU (7.77x realtime on ARM SBCs, sub-second transcription for short queries).
-- **LLM**: Local Ollama inference (`gemma2:2b-instruct-q4_0` by default, with optional `gemma3-fixed:latest` model swapping).
-- **TTS**: Piper TTS (default) or KittenTTS, with pre-configured voice mappings for `glados`, `libritts_r`, and `lessac`.
-- **Startup greetings**: Time-aware, GLaDOS-style, and randomized greeting pools (`src/greeting_phrases.py`).
+## Hardware requirements
 
-### LED Feedback (Adafruit Voice Bonnet)
-Drives the 3 RGB DotStar LEDs (`CLK=D6`, `DATA=D5`):
-- **Purple wave**: Startup sequence
-- **Orange spinner**: Loading models
-- **Green flash**: Ready
-- **Blue breathing**: Idle (waiting for button press)
-- **Cyan**: Listening
-- **Blue spinner**: Thinking / generating response
-- **Audio waveform**: Real-time amplitude feedback during speech playback
+| Part | Details |
+| --- | --- |
+| **Raspberry Pi 5** | 4 GB RAM minimum, 8 GB recommended |
+| **Adafruit Voice Bonnet** | Two microphones, two 1 W speaker outputs, three RGB lights and a push button |
+| **Speaker** | 4-8 ohm, plugged into the bonnet. Optional, because the bonnet also has a headphone jack |
+| **MicroSD card** | 64 GB or more, Class 10 or better |
+| **Power supply** | The official Raspberry Pi 5 USB-C supply, 27 W recommended |
+| **Cooling** | Optional. Active cooling is recommended, so that long answers don't overheat and slow the Pi |
 
-## Hardware Requirements
+### Wiring
 
-### Required
-- **Raspberry Pi 5** (4 GB RAM minimum, 8 GB recommended)
-- **Adafruit Voice Bonnet** (stereo microphones, 3 W stereo amp, 3x RGB DotStar LEDs, push button on `D17`)
-- **MicroSD card** 64 GB+ (Class 10 or better)
-- **Power supply**: Official Raspberry Pi 5 USB-C (27 W recommended)
+With the Pi unplugged, press the bonnet onto the Pi's GPIO header. There is nothing else to wire except the speaker. The program uses these pins:
 
-### Optional
-- **Speaker(s)**: 4-8 ohm speaker connected to the Voice Bonnet
-- **Cooling**: Active cooling recommended to avoid thermal throttling during sustained inference
+| Part of the bonnet | Pin |
+| --- | --- |
+| **Button** | `D17` (GPIO17) |
+| **Lights, clock** | `D6` (GPIO6) |
+| **Lights, data** | `D5` (GPIO5) |
 
 ## Installation
 
-### Automated Install
+> [!WARNING]
+> **The installer can't finish at the moment** (checked in December 2026). Some versions pinned in `requirements.txt` conflict with each other or are no longer published, so `pip` rejects the list. The GLaDOS voice is also missing from the address that `install.sh` downloads it from. When the installer stops, the reason is in `install.log`.
+
+### Before you start
+
+1. Install the bonnet's sound driver by following Adafruit's [audio setup guide](https://learn.adafruit.com/adafruit-voice-bonnet/audio-setup).
+2. Run `aplay -l` and note the bonnet's card number. If it isn't 0, change `plughw:0,0` in `config/voice_ai_config.yaml` to match. Card 3 is `plughw:3,0`.
+3. Check that `python3 --version` shows 3.11 or 3.12. The pinned packages don't support older or newer versions.
+
+### Automated install
 
 ```bash
 git clone https://github.com/eric-rolph/pi5-local-voice-assistant.git
@@ -54,14 +61,14 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`install.sh` installs apt dependencies, creates `voice_ai_env`, installs `requirements.txt`, sets up Ollama and pulls `gemma2:2b-instruct-q4_0`, downloads the GLaDOS Piper voice model, copies `config/secrets.py.example` to `config/secrets.py`, and generates `start_assistant.sh`.
+`install.sh` installs the system packages, creates `voice_ai_env`, installs `requirements.txt`, sets up Ollama (which runs the language model) and pulls `gemma2:2b-instruct-q4_0`, tries to download the GLaDOS voice for Piper (which does the speaking), copies `config/secrets.py.example` to `config/secrets.py`, and generates `start_assistant.sh`.
 
-### Manual Installation
+### Manual installation
 
 <details>
 <summary>Expand manual installation steps</summary>
 
-#### 1. System Dependencies
+#### 1. System packages
 
 ```bash
 sudo apt update && sudo apt upgrade -y
@@ -70,7 +77,7 @@ sudo apt install -y python3-pip python3-venv python3-dev git portaudio19-dev \
     build-essential cmake libopenblas-dev libasound2-dev libsndfile1 ffmpeg
 ```
 
-#### 2. Python Environment
+#### 2. Python environment
 
 ```bash
 python3 -m venv voice_ai_env
@@ -80,19 +87,18 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-#### 3. Ollama LLM Setup
+#### 3. Ollama and the language model
 
 ```bash
 curl -fsSL https://ollama.com/install.sh | sh
 
 # Default model for Pi 5
 ollama pull gemma2:2b-instruct-q4_0
-
-# Optional larger model for model-swap commands
-ollama pull gemma3-fixed:latest
 ```
 
-#### 4. Piper TTS Voice Models
+To use the "swap model" voice command, pull a second model from the [Ollama library](https://ollama.com/library). The `gemma3-fixed` name in the config file is not in that library.
+
+#### 4. A Piper voice
 
 ```bash
 mkdir -p models/piper
@@ -109,13 +115,11 @@ wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_
 cd ../..
 ```
 
-> **Note:** `glados.onnx` and `glados.onnx.json` (the default `tts.voice: "glados"` in `config/voice_ai_config.yaml`) are not hosted in `rhasspy/piper-voices` and must be placed in `models/piper/` separately, or switch `tts.voice` in `config/voice_ai_config.yaml` to `libritts_r` or `lessac`.
+Then set `tts.voice` in `config/voice_ai_config.yaml` to the voice you downloaded. The default is `glados`, but `glados.onnx` and `glados.onnx.json` are not hosted in `rhasspy/piper-voices`. To use that voice, put both files in `models/piper/` yourself.
 
-#### 5. Configuration
+#### 5. Settings
 
 ```bash
-cp config/secrets.py.example config/secrets.py
-nano config/secrets.py          # Optional: Wi-Fi or timezone settings
 nano config/voice_ai_config.yaml
 ```
 
@@ -123,40 +127,50 @@ nano config/voice_ai_config.yaml
 
 ## Usage
 
-### Running Manually
+### Start it
 
 ```bash
 source voice_ai_env/bin/activate
 python src/voice_ai_assistant.py
 ```
 
-Or use the launcher created by `install.sh`:
+If `install.sh` finished, you can use its launcher instead:
 
 ```bash
 ./start_assistant.sh
 ```
 
-On startup, the LEDs run a purple wave while initializing, flash green when ready, speak a startup greeting, and switch to blue breathing in idle mode.
+The lights run a purple wave while it starts and flash green when it is ready. It speaks a greeting, then the lights breathe blue while it waits.
 
-### Voice Interaction
+### Ask a question
 
-1. **Press the button** (`D17`): LEDs turn cyan (listening).
-2. **Speak your query**: Records up to `max_record_duration` (default 10 seconds) or until silence/release.
-3. **Wait for processing**: STT transcribes the audio, then LEDs show a blue spinner while Ollama generates a response.
-4. **Listen**: Speech plays through ALSA (`plughw:0,0`) with live LED waveform output.
+1. **Hold the button.** The lights turn cyan.
+2. **Speak, then let go.** It also stops recording after about 2 seconds of silence, or after 10 seconds.
+3. **Wait.** The lights show a blue spinner while it works out an answer.
+4. **Listen.** The lights follow the sound. Press the button to interrupt.
 
-### Built-in Voice Commands
+| Lights | What it is doing |
+| --- | --- |
+| **Purple wave** | Starting |
+| **Orange spinner** | Loading models |
+| **Green flash** | Ready |
+| **Blue breathing** | Waiting for the button |
+| **Cyan** | Listening |
+| **Blue spinner** | Thinking |
+| **Moving with the sound** | Speaking |
 
-- **"Swap model"** / **"Switch model"** / **"Change model"**: Cycle between configured Ollama models.
-- **"Check temperature"**: Speak current Raspberry Pi CPU temperature.
-- **"Check memory"**: Speak memory usage percentage and available megabytes.
+### Built-in voice commands
 
-### Running as a systemd Service (Optional)
+- **"Swap model"**, **"switch model"** or **"change model"**: moves to the next model installed in Ollama
+- **"Check temperature"**: says the Pi's CPU temperature
+- **"Check memory"**: says how much memory is used and how many megabytes are free
+
+### Start it automatically with systemd (optional)
 
 <details>
 <summary>Expand systemd service setup</summary>
 
-Create `/etc/systemd/system/voice-assistant.service`:
+Create the service file. Change `pi` and the paths if your username or folder is different.
 
 ```bash
 sudo nano /etc/systemd/system/voice-assistant.service
@@ -192,23 +206,49 @@ journalctl -u voice-assistant -f
 
 </details>
 
+## Troubleshooting
+
+| Problem | What to try |
+| --- | --- |
+| **The installer stops** | Read the end of `install.log`, and see the warning under [Installation](#installation) |
+| **`Voice model not found`** | Put that voice's two files in `models/piper/`, or change `tts.voice` to a voice you have |
+| **The first start fails** | Check the internet connection. It has to download the speech model once |
+| **No sound** | Check the speaker plug, the volume in `alsamixer`, and the card number with `aplay -l`. Then try the sound test below |
+| **It doesn't hear you** | Check the bonnet's on/off switch, which turns its audio off. The program records from the system's default microphone |
+| **The button does nothing** | Check that the bonnet is pressed fully onto the header. `pinctrl get 17` shows the button's pin |
+| **The lights stay off** | Check that your user is allowed to use GPIO, or test once with `sudo` |
+| **Slow answers** | Say "check temperature", or run `vcgencmd measure_temp`. A hot Pi slows down |
+| **Ollama connection failed** | Start it with the commands below |
+
+Test the sound. Use your own card number in place of the first 0:
+
+```bash
+aplay -D plughw:0,0 /usr/share/sounds/alsa/Front_Center.wav
+```
+
+Check Ollama, start it, list its models and follow its log:
+
+```bash
+systemctl status ollama
+sudo systemctl start ollama
+ollama list
+journalctl -u ollama -f
+```
+
 ## Configuration
 
-### Main Configuration (`config/voice_ai_config.yaml`)
+Settings are in `config/voice_ai_config.yaml`. These are the ones you are most likely to change:
 
 ```yaml
 llm:
   default_model: "gemma2:2b-instruct-q4_0"
-  large_model: "gemma3-fixed:latest"
   system_prompt: "You are a helpful voice assistant. Give very brief answers in 1-2 sentences."
   max_tokens: 500
   temperature: 0.1
 
-tts_engine: "piper"
+tts_engine: "piper"  # Or kittentts
 tts:
   voice: "glados"  # Options: glados, libritts_r, lessac
-  speed: 1.0
-  volume: 0.8
 
 audio:
   sample_rate: 22050
@@ -220,19 +260,13 @@ hardware:
     audio_device: "plughw:0,0"
 ```
 
-### Secrets (`config/secrets.py`)
+The program doesn't read every key in that file yet. Changing `tts.speed`, `tts.volume`, `stt.quantization`, `pipeline.cpu_affinity` or `llm.large_model` has no effect.
 
-Copy `config/secrets.py.example` to `config/secrets.py` if you need local credentials or timezone settings. `config/secrets.py` is gitignored and not required for offline operation.
+### Passwords and keys
 
-```python
-secrets = {
-    "ssid": "",        # Optional Wi-Fi
-    "password": "",    # Optional Wi-Fi password
-    "timezone": "UTC",
-}
-```
+You don't need any. Set up Wi-Fi in Raspberry Pi OS, not here. The template `config/secrets.py.example` has places for Wi-Fi and timezone details, but the program doesn't read them. If you make a `config/secrets.py`, Git ignores it. Never commit it.
 
-## Measured Latency
+## Measured latency
 
 Typical response times on a Raspberry Pi 5 (8 GB):
 
@@ -243,7 +277,14 @@ Typical response times on a Raspberry Pi 5 (8 GB):
 | TTS | 1-2s | Piper TTS |
 | **Total** | **3.5-7.5s** | Button release to audio playback |
 
-## Project Structure
+## How it works
+
+- **Speech to text:** `onnx-asr` runs the INT8 (compressed) `nemo-parakeet-tdt-0.6b-v2` model on the CPU. It runs at 7.77x realtime on ARM SBCs, with sub-second transcription for short questions.
+- **Language model:** Ollama runs `gemma2:2b-instruct-q4_0` by default.
+- **Text to speech:** Piper by default, or KittenTTS. Three Piper voices are set up by name: `glados`, `libritts_r` and `lessac`.
+- **Greetings:** picked from time-aware, GLaDOS-style and random lists in `src/greeting_phrases.py`.
+
+## Project structure
 
 ```text
 pi5-local-voice-assistant/
@@ -266,59 +307,19 @@ pi5-local-voice-assistant/
 ├── install.sh                  # Automated Pi setup script
 ├── requirements.txt
 ├── SECURITY.md
+├── NOTICE.md
 └── LICENSE
 ```
 
-## Troubleshooting
+## Tests and security
 
-<details>
-<summary><b>LEDs not working</b></summary>
-
-- Verify DotStar pin mapping (`CLK=D6`, `DATA=D5`).
-- Check GPIO/SPI permissions or test with `sudo`.
-- Inspect `sudo dmesg | grep spi` for SPI errors.
-</details>
-
-<details>
-<summary><b>Button not responding</b></summary>
-
-- Confirm the Voice Bonnet button is on `GPIO17` (`D17`) with internal pull-up enabled.
-- Inspect pin state with `gpio readall`.
-</details>
-
-<details>
-<summary><b>No audio output</b></summary>
-
-- Verify speaker wiring on the Voice Bonnet.
-- Test ALSA playback directly: `aplay -D plughw:0,0 /usr/share/sounds/alsa/Front_Center.wav`.
-- Check device indices with `aplay -l` and mixer levels with `alsamixer`.
-</details>
-
-<details>
-<summary><b>Slow STT processing</b></summary>
-
-- Confirm `stt.quantization: int8` in `config/voice_ai_config.yaml`.
-- Check CPU temperature (`vcgencmd measure_temp`) for thermal throttling.
-- Check `pipeline.cpu_affinity` settings in `config/voice_ai_config.yaml`.
-</details>
-
-<details>
-<summary><b>Ollama connection failed</b></summary>
-
-- Check service state: `systemctl status ollama` (or start with `sudo systemctl start ollama`).
-- Verify pulled models: `ollama list`.
-- Inspect logs: `journalctl -u ollama -f`.
-</details>
-
-## Tests and Security
-
-Run the unit test suite (hardware dependencies are mocked in `tests/`):
+Run the unit tests (hardware is mocked, so you don't need a Pi):
 
 ```bash
 pytest tests/
 ```
 
-All inference runs on-device with no telemetry or external API calls. See [SECURITY.md](SECURITY.md) for vulnerability reporting.
+See [SECURITY.md](SECURITY.md) for security advice, and [NOTICE.md](NOTICE.md) for third-party licenses.
 
 ## License
 
