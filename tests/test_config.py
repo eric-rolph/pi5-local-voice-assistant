@@ -97,3 +97,21 @@ def test_load_config_returns_defaults_for_corrupt_yaml(tmp_path: Path):
     cfg = assistant._load_config(str(bad_file))
     assert cfg["audio"]["channels"] == 1
     assert cfg["hardware"]["voice_bonnet"]["button_pin"] == "D17"
+
+
+def test_installer_downloads_the_default_voice():
+    """A fresh install must fetch the voice that the shipped config selects."""
+    root = Path(__file__).resolve().parent.parent
+    cfg = yaml.safe_load(
+        (root / "config" / "voice_ai_config.yaml").read_text(encoding="utf-8")
+    )
+    voice = TTSManager(engine="piper", voice=cfg["tts"]["voice"])
+    downloads = [
+        line
+        for line in (root / "install.sh").read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("for file in ")
+    ]
+
+    assert len(downloads) == 1
+    names = downloads[0].strip().removeprefix("for file in ").removesuffix("; do").split()
+    assert names == [voice.piper_model_path.name, voice.piper_config_path.name]

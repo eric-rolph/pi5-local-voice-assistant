@@ -81,6 +81,6 @@ tts:
   device: cpu
   pitch: 0.0
   speed: 1.0
-  voice: glados
+  voice: libritts_r
   volume: 0.8
 tts_engine: piper

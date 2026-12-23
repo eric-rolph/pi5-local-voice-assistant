@@ -83,7 +83,7 @@ class TTSManager:
             self.tts_instance = KittenTTS()
             self.logger.info("🐱 KittenTTS engine loaded")
         except ImportError as e:
-            self.logger.error(f"❌ KittenTTS not available: {e}")
+            self.logger.error(f"❌ KittenTTS not available: {e}. Install it with: pip install -r requirements-kittentts.txt")
             raise
     
     async def _init_piper(self):

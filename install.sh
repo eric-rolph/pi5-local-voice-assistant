@@ -92,6 +92,8 @@ install_system_dependencies() {
         python3-venv
         python3-dev
         git
+        swig            # lgpio is built from source on Python 3.13
+        liblgpio-dev
         portaudio19-dev
         libasound2-dev
         build-essential
@@ -171,32 +173,36 @@ install_ollama() {
 }
 
 download_voice_models() {
-    print_step "Downloading GLaDOS voice model..."
+    print_step "Downloading Piper voice (LibriTTS-R)..."
     
     PIPER_DIR="$PROJECT_DIR/models/piper"
+    VOICE_URL="https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/libritts_r/medium"
     mkdir -p "$PIPER_DIR"
     
-    cd "$PIPER_DIR"
+    for file in en_US-libritts_r-medium.onnx en_US-libritts_r-medium.onnx.json; do
+        if [ -f "$PIPER_DIR/$file" ]; then
+            print_success "$file already exists"
+            continue
+        fi
+        
+        # Download under a temporary name, so that a broken download is not
+        # mistaken for a finished one on the next run
+        if wget -nv -O "$PIPER_DIR/$file.part" "$VOICE_URL/$file" >> "$LOG_FILE" 2>&1; then
+            mv "$PIPER_DIR/$file.part" "$PIPER_DIR/$file"
+            print_success "$file downloaded"
+        else
+            rm -f "$PIPER_DIR/$file.part"
+            print_error "Could not download $file - check $LOG_FILE"
+            exit 1
+        fi
+    done
     
-    if [ -f "glados.onnx" ]; then
-        print_success "GLaDOS voice model already exists"
+    if [ -f "$PIPER_DIR/glados.onnx" ] && [ -f "$PIPER_DIR/glados.onnx.json" ]; then
+        print_success "GLaDOS voice files found - set tts.voice to \"glados\" to use them"
     else
-        wget -q --show-progress \
-            https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/glados/medium/glados.onnx \
-            >> "$LOG_FILE" 2>&1
-        print_success "GLaDOS voice model downloaded"
+        print_warning "GLaDOS voice skipped: there is no official download for it."
+        print_warning "The assistant will use LibriTTS-R. See models/piper/README.md to add your own GLaDOS files."
     fi
-    
-    if [ -f "glados.onnx.json" ]; then
-        print_success "GLaDOS config already exists"
-    else
-        wget -q --show-progress \
-            https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/glados/medium/glados.onnx.json \
-            >> "$LOG_FILE" 2>&1
-        print_success "GLaDOS config downloaded"
-    fi
-    
-    cd "$PROJECT_DIR"
 }
 
 setup_configuration() {
@@ -242,20 +248,30 @@ run_system_test() {
     
     # Test imports
     print_step "Testing Python imports..."
-    python3 << 'PYTHON_EOF' >> "$LOG_FILE" 2>&1
+    if python3 << 'PYTHON_EOF' >> "$LOG_FILE" 2>&1
 import sys
+from importlib.util import find_spec
 try:
-    import pyaudio
+    import lgpio
     import numpy
-    import yaml
     import ollama
+    import onnx_asr
+    import piper
+    import psutil
+    import pyaudio
+    import sounddevice
+    import soundfile
+    import yaml
+    # These only import on a Raspberry Pi, so just check that they are installed
+    for name in ("board", "digitalio", "adafruit_dotstar", "adafruit_debouncer"):
+        if find_spec(name) is None:
+            raise ImportError(f"No module named '{name}'")
     print("✓ Core imports successful")
-except ImportError as e:
+except (ImportError, OSError) as e:
     print(f"✗ Import failed: {e}")
     sys.exit(1)
 PYTHON_EOF
-    
-    if [ $? -eq 0 ]; then
+    then
         print_success "Python imports OK"
     else
         print_error "Python import test failed - check $LOG_FILE"
@@ -314,7 +330,7 @@ main() {
     echo "  • Python virtual environment"
     echo "  • Python packages"
     echo "  • Ollama LLM server"
-    echo "  • GLaDOS voice model"
+    echo "  • Piper voice model (LibriTTS-R)"
     echo ""
     echo -e "${YELLOW}Installation log:${NC} $LOG_FILE"
     echo ""
